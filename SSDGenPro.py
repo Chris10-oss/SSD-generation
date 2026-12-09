@@ -63,9 +63,9 @@ SYNTHETIC_DEMO = False
 
 CONFIG = dict(
     # INPUTS
-    STUDY_AREA_PATH=r"copy the shape file of the study area",
-    BUILDINGS_PATH=r"copy the shape file of the buildings",
-    ROADS_PATH=None,  # Optional: use your own roads; else download from OSM
+    STUDY_AREA_PATH=r"copy the shape file of the study area", #r"copy the shape file of the study area"
+    BUILDINGS_PATH=r"copy the shape file of the buildings", #r"copy the shape file of the buildings"
+    ROADS_PATH=r"copy the shape file of the buildings", #None,  # Optional: use your own roads; else download from OSM
     OSM_CACHE_PATH="",  # Optional: path to cache downloaded OSM roads as GPKG (fast re-runs). "" disables caching. r"copy the folder path for your outputs"
 
     # CRS
@@ -116,7 +116,8 @@ CONFIG = dict(
     },
 
     # OUTPUTS
-    OUTPUT_DIR=r"D:\PostDoc\Papers\Synthetic\Script\test\Results1",
+    LOCAL_SHORT_ROAD_MIDPOINT=True,  # Place one midpoint on each available kerb of short local lines.
+    OUTPUT_DIR=r"add here the folder path for the results",
     EXPORT_QA=True,         # buffered polygons + backbone
     EXPORT_GPKG=True,       # also export a GeoPackage alongside Shapefiles
     GPKG_NAME="ssdgen_outputs.gpkg",
@@ -153,6 +154,7 @@ class SSDGenConfig:
     stagger_phase_right: float
     min_ssd_spacing: float
     qa_buffers_m: Dict[str, float]
+    local_short_road_midpoint: bool
     output_dir: str
     export_qa: bool
     export_gpkg: bool
@@ -187,6 +189,7 @@ class SSDGenConfig:
             stagger_phase_right=float(d.get("STAGGER_PHASE_RIGHT", 0.5)),
             min_ssd_spacing=float(d["MIN_SSD_SPACING"]),
             qa_buffers_m=d["QA_BUFFERS_M"],
+            local_short_road_midpoint=bool(d.get("LOCAL_SHORT_ROAD_MIDPOINT", True)),
             output_dir=d["OUTPUT_DIR"],
             export_qa=bool(d["EXPORT_QA"]),
             export_gpkg=bool(d["EXPORT_GPKG"]),
@@ -288,7 +291,7 @@ class SSDGen:
     def load_roads(self, study: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         if self.cfg.roads_path:
             roads = gpd.read_file(self.cfg.roads_path).to_crs(study.crs)
-            roads = gpd.overlay(roads, study[[study.geometry.name]], how="intersection")
+            roads = gpd.clip(roads, study, keep_geom_type=False).sort_index()
             self.log(f"[roads] Loaded user roads: {len(roads)}")
             return roads
 
@@ -375,12 +378,19 @@ class SSDGen:
             for g in geom.geoms:
                 if isinstance(g, LineString):
                     yield g
-        else:
-            try:
-                m = linemerge(geom)
-                yield from SSDGen._iter_lines(m)
-            except Exception:
-                return
+        elif geom.geom_type == "GeometryCollection":
+            for part in geom.geoms:
+                yield from SSDGen._iter_lines(part)
+
+    @staticmethod
+    def _iter_polygons(geom):
+        if geom is None or geom.is_empty:
+            return
+        if geom.geom_type == "Polygon":
+            yield geom
+        elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+            for part in geom.geoms:
+                yield from SSDGen._iter_polygons(part)
 
     @staticmethod
     def _offset_lines(line: LineString, offset: float, side: str):
@@ -442,14 +452,23 @@ class SSDGen:
                 for line in self._iter_lines(geometries[index]):
                     left_lines = self._offset_lines(line, kerb, "left")
                     right_lines = self._offset_lines(line, kerb, "right")
-                    if not left_lines or not right_lines:
+                    if not self.cfg.roads_path and (not left_lines or not right_lines):
                         continue
-                    left, right = left_lines[0], right_lines[0]
-                    length = min(left.length, right.length)
-                    for side, offset_line, start in (
-                        ("left", left, start_left), ("right", right, start_right)
-                    ):
+                    kerbs = [
+                        (side, offsets_for_side[0], start)
+                        for side, offsets_for_side, start in (
+                            ("left", left_lines, start_left),
+                            ("right", right_lines, start_right),
+                        )
+                        if offsets_for_side and offsets_for_side[0].length > 0
+                    ]
+                    if not kerbs:
+                        continue
+                    length = min(offset_line.length for _, offset_line, _ in kerbs)
+                    for side, offset_line, start in kerbs:
                         distances = np.arange(start, length, spacing)
+                        if not len(distances) and self.cfg.roads_path and self.cfg.local_short_road_midpoint:
+                            distances = np.array([offset_line.length / 2])
                         if not len(distances):
                             continue
                         if _interpolate_points is None:
@@ -465,6 +484,29 @@ class SSDGen:
         return gpd.GeoDataFrame(
             {"class": classes, "side": sides, "spacing_m": spacings, "kerb_m": offsets},
             geometry=points, crs=roads.crs,
+        )
+
+    def points_on_road_polygon_edges(self, polygons, study):
+        """Use mapped road edges directly, with no centreline offset."""
+        spacing = float(self.cfg.spacing_map.get("_default", 50))
+        study_boundary = union_all_geoms(study.geometry).boundary
+        footprint = union_all_geoms(polygons)
+        points = []
+        for polygon in self._iter_polygons(footprint):
+            # Drop artificial edges introduced by clipping at the study boundary.
+            boundary = LineString(polygon.exterior.coords).difference(study_boundary)
+            if boundary.geom_type == "MultiLineString":
+                boundary = linemerge(boundary)
+            for edge in self._iter_lines(boundary):
+                if edge.length <= 0:
+                    continue
+                count = max(1, math.floor(edge.length / spacing))
+                step = edge.length / count
+                points.extend(edge.interpolate((i + 0.5) * step) for i in range(count))
+        return gpd.GeoDataFrame(
+            {"class": ["other"] * len(points), "side": ["edge"] * len(points),
+             "spacing_m": [spacing] * len(points), "kerb_m": [0.0] * len(points)},
+            geometry=points, crs=study.crs,
         )
 
     # --------------- Min distance enforcement ----------------
@@ -562,7 +604,11 @@ class SSDGen:
     # ---------------------- QA layers -------------------------
     def buffer_roads_for_qa(self, roads: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         roads = self.normalize_highway(roads)
-        parts = []
+        polygons = [part for geom in roads.geometry for part in self._iter_polygons(geom)]
+        parts = [gpd.GeoSeries(polygons, crs=roads.crs)] if polygons else []
+        # QA uses mapped polygon footprints and buffers only road centrelines.
+        roads = roads.explode(index_parts=False, ignore_index=True)
+        roads = roads.loc[roads.geom_type.isin(["LineString", "MultiLineString"])]
         seen = {}
         for klass, buf in self.cfg.qa_buffers_m.items():
             selected = roads["__hw__"].str.contains(
@@ -685,16 +731,35 @@ class SSDGen:
 
         # Roads → filter classes
         roads = self.load_roads(study)
-        roads = self.filter_by_highway(roads)
+        # roads = self.filter_by_highway(roads)
+        if self.cfg.roads_path:
+            roads = self.normalize_highway(roads)
+            self.log(f"[roads] Using all {len(roads)} local roads without highway filtering.")
+        else:
+            roads = self.filter_by_highway(roads)
         if roads.empty:
             raise RuntimeError("No roads remain after highway filtering. Consider enabling INCLUDE_LOCALS or adjusting INCLUDE_HIGHWAYS.")
 
-        self.log(f"[roads] Unique highway tags (sample): {sorted(pd.Series(roads['__hw__']).astype(str).str.lower().unique())[:30]}")
+        # self.log(f"[roads] Unique highway tags (sample): {sorted(pd.Series(roads['__hw__']).astype(str).str.lower().unique())[:30]}")
+        self.log(f"[roads] Highway tags (sample): {sorted(roads['__hw__'].unique())[:30]}")
 
         # Generate kerb-side staggered SSDs
+        geometry_counts = roads.geom_type.value_counts().to_dict()
+        self.log(f"[roads] Geometry types after clipping: {geometry_counts}")
         ssds_raw = self.points_on_kerbs_staggered(roads)
+        if self.cfg.roads_path:
+            polygons = [part for geom in roads.geometry for part in self._iter_polygons(geom)]
+            if polygons:
+                edge_points = self.points_on_road_polygon_edges(polygons, study)
+                self.log(f"[place] Candidates on dissolved road polygon edges: {len(edge_points)}")
+                if not edge_points.empty:
+                    ssds_raw = pd.concat([ssds_raw, edge_points], ignore_index=True)
         if ssds_raw.empty:
-            raise RuntimeError("No SSD candidate points generated.")
+            raise RuntimeError(
+                f"No SSD candidates from clipped geometry types {geometry_counts}. "
+                "Check for usable road centrelines or polygon edges within the study area, "
+                "and review the kerb offset and candidate spacing."
+            )
         self.log(f"[place] SSD candidates: {len(ssds_raw)}")
 
         # Global min distance (pass 1)
@@ -789,7 +854,8 @@ def run_synthetic_demo(base_dir: Optional[Path] = None):
     settings = deepcopy(CONFIG)
     settings.update(STUDY_AREA_PATH=str(study_path), ROADS_PATH=str(roads_path),
                     BUILDINGS_PATH=str(buildings_path), OSM_CACHE_PATH=None,
-                    OUTPUT_DIR=str(base_dir / "results"), TARGET_CRS=crs,
+                    LOCAL_SHORT_ROAD_MIDPOINT=True,  # Place one midpoint on each available kerb of short local lines.
+    OUTPUT_DIR=str(base_dir / "results"), TARGET_CRS=crs,
                     EXPORT_QA=True, EXPORT_GPKG=True,
                     RUN_TAG="Reproducible synthetic demonstration")
     generator = SSDGen(SSDGenConfig.from_dict(settings))
