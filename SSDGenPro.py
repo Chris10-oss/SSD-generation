@@ -1,5 +1,5 @@
 # SSDGen — Synthetic Storm Drain Generator
-# Authors: Christos Iliadis
+# Authors: Dr Christos Iliadis
 # Host: Newcastle University, University of Thessaly
 # Final version, November 2026
 # Run in Spyder, an IDE, or Python. Edit CONFIG below for your own datasets.
